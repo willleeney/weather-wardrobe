@@ -1,0 +1,24 @@
+appId: com.wtw
+---
+# Cancel delete keeps the item
+- launchApp
+- extendedWaitUntil:
+    visible: "save"
+    timeout: 15000
+
+# Add a temp item
+- tapOn: "add your own..."
+- inputText: "tempitem"
+- tapOn: "+"
+- assertVisible: "tempitem"
+
+# Tap the last x button
+- tapOn:
+    text: "×"
+    index: -1
+
+# Tap cancel
+- tapOn: "cancel"
+
+# Item should still be there
+- assertVisible: "tempitem"

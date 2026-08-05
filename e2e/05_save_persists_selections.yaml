@@ -1,0 +1,21 @@
+appId: com.wtw
+---
+# Saving persists selections across app reopens
+- launchApp
+- extendedWaitUntil:
+    visible: "save"
+    timeout: 15000
+
+# Tap save with current selections
+- tapOn: "save"
+- assertVisible: "logged today"
+
+# Close and reopen
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible: "save"
+    timeout: 15000
+
+# Should show "logged today" because today's entry exists
+- assertVisible: "logged today"

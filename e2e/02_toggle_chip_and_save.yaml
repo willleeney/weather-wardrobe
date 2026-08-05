@@ -1,0 +1,16 @@
+appId: com.wtw
+---
+# Toggle a clothing item and save
+- launchApp
+- extendedWaitUntil:
+    visible: "what did you wear?"
+    timeout: 15000
+
+# Tap t-shirt to deselect it
+- tapOn: "t-shirt"
+
+# Tap save
+- tapOn: "save"
+
+# Should stay on screen and show "logged today"
+- assertVisible: "logged today"

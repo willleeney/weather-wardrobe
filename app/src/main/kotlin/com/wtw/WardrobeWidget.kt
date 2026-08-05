@@ -18,14 +18,11 @@ import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import android.content.SharedPreferences
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
-
-private const val PREFS = "wtw_cache"
 
 private const val TAG = "WTW"
 
@@ -33,6 +30,7 @@ class WardrobeWidget : AppWidgetProvider() {
 
     companion object {
         @Volatile private var updating = false
+        @Volatile private var lastUpdateStart = 0L
     }
 
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
@@ -52,10 +50,16 @@ class WardrobeWidget : AppWidgetProvider() {
 
     private fun doUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
         if (updating) {
-            Log.d(TAG, "Already updating, skipping")
-            return
+            // Don't stay stuck forever — allow retry after 60s
+            val elapsed = System.currentTimeMillis() - lastUpdateStart
+            if (elapsed < 60_000) {
+                Log.d(TAG, "Already updating (${elapsed / 1000}s ago), skipping")
+                return
+            }
+            Log.w(TAG, "Update stuck for ${elapsed / 1000}s, forcing retry")
         }
         updating = true
+        lastUpdateStart = System.currentTimeMillis()
         ids.forEach { id -> updateWidget(ctx, mgr, id) }
     }
 
@@ -65,6 +69,14 @@ class WardrobeWidget : AppWidgetProvider() {
         }
         return PendingIntent.getBroadcast(
             ctx, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun feedbackPendingIntent(ctx: Context): PendingIntent {
+        val intent = Intent(ctx, FeedbackActivity::class.java)
+        return PendingIntent.getActivity(
+            ctx, 1, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
@@ -81,54 +93,60 @@ class WardrobeWidget : AppWidgetProvider() {
 
         thread {
             try {
-                // Retry up to 3 times for network issues
                 var weather: Weather? = null
-                var lastErr: Exception? = null
                 var fromCache = false
-                for (attempt in 1..3) {
-                    try {
-                        weather = fetchWeather(ctx)
-                        break
-                    } catch (e: java.net.SocketException) {
-                        Log.w(TAG, "Attempt $attempt failed: ${e.message}")
-                        lastErr = e
-                        Thread.sleep(1000L * attempt)
-                    } catch (e: java.io.IOException) {
-                        Log.w(TAG, "Attempt $attempt failed: ${e.message}")
-                        lastErr = e
-                        Thread.sleep(1000L * attempt)
-                    }
-                }
 
-                if (weather == null && lastErr != null) {
-                    Log.w(TAG, "Fetch failed, trying cache")
-                    val cached = loadCache(ctx)
-                    if (cached != null) {
+                // Use fresh cache if available (< 30 min)
+                val cached = loadCachedWeather(ctx)
+                if (cached != null && cacheAge(ctx) < 30 * 60_000) {
+                    weather = cached
+                    fromCache = true
+                    Log.d(TAG, "Using fresh cache (${cacheAge(ctx) / 1000}s old)")
+                } else {
+                    // Fetch fresh data, retry up to 3 times
+                    var lastErr: Exception? = null
+                    for (attempt in 1..3) {
+                        try {
+                            weather = fetchWeather(ctx)
+                            break
+                        } catch (e: java.net.SocketException) {
+                            Log.w(TAG, "Attempt $attempt failed: ${e.message}")
+                            lastErr = e
+                            Thread.sleep(1000L * attempt)
+                        } catch (e: java.io.IOException) {
+                            Log.w(TAG, "Attempt $attempt failed: ${e.message}")
+                            lastErr = e
+                            Thread.sleep(1000L * attempt)
+                        }
+                    }
+
+                    if (weather == null && cached != null) {
+                        Log.w(TAG, "Fetch failed, using stale cache")
                         weather = cached
                         fromCache = true
-                    } else {
+                    } else if (weather == null && lastErr != null) {
                         throw lastErr
                     }
                 }
 
                 if (weather == null) {
-                    Log.e(TAG, "fetchWeather returned null")
-                    val cached = loadCache(ctx)
-                    if (cached != null) {
-                        weather = cached
-                        fromCache = true
-                    } else {
-                        showError(ctx, mgr, id, "No location — open app to grant permission")
-                        return@thread
-                    }
+                    Log.e(TAG, "No weather and no cache")
+                    showError(ctx, mgr, id, "No location \u2014 open app to grant permission")
+                    return@thread
                 }
 
-                if (!fromCache) saveCache(ctx, weather!!)
+                if (!fromCache) saveCachedWeather(ctx, weather)
 
-                Log.d(TAG, "Got weather: ${weather!!.phrase}, ${weather.tempMin}-${weather.tempMax} (cached=$fromCache)")
-                val rec = recommend(weather)
+                // Try learned model first, fall back to rules, filter by palette
+                val rec = recommendFiltered(ctx, weather!!)
+                val usingModel = modelSampleCount(ctx) > 0
+
+                Log.d(TAG, "Got weather: ${weather.phrase}, ${weather.tempMin}-${weather.tempMax} " +
+                    "(cached=$fromCache, model=$usingModel)")
+
                 val v = RemoteViews(ctx.packageName, R.layout.widget_layout)
                 v.setOnClickPendingIntent(R.id.widget_root, pending)
+                v.setOnClickPendingIntent(R.id.btn_log, feedbackPendingIntent(ctx))
 
                 v.setTextViewText(R.id.location, weather.location.lowercase())
                 v.setTextViewText(R.id.date,
@@ -146,22 +164,25 @@ class WardrobeWidget : AppWidgetProvider() {
                 // Weather icon
                 v.setImageViewResource(R.id.weather_icon, weatherIcon(weather.weatherCode))
 
-                // Recommendations
-                if (rec.coat != null) {
-                    v.setTextViewText(R.id.rec_coat, rec.coat)
-                } else {
-                    v.setTextViewText(R.id.rec_coat, "no coat")
-                }
-                v.setTextViewText(R.id.rec_top, rec.top)
-                v.setTextViewText(R.id.rec_bottom, rec.bottoms)
-                v.setTextViewText(R.id.rec_shoes, rec.shoes)
+                // Recommendations — distribute items across 4 lines
+                val lines = distributeItems(rec.items)
+                v.setTextViewText(R.id.rec_coat, lines.getOrElse(0) { "" })
+                v.setTextViewText(R.id.rec_top, lines.getOrElse(1) { "" })
+                v.setTextViewText(R.id.rec_bottom, lines.getOrElse(2) { "" })
+                v.setTextViewText(R.id.rec_shoes, lines.getOrElse(3) { "" })
 
+                // Note line
                 val time = SimpleDateFormat("HH:mm", Locale.UK).format(System.currentTimeMillis())
                 var noteText = time
+                if (usingModel) {
+                    val n = modelSampleCount(ctx)
+                    noteText = "learned ($n) \u00B7 $noteText"
+                }
                 if (fromCache) {
                     val mins = cacheAge(ctx) / 60_000
-                    noteText = if (mins < 60) "cached ${mins}m ago \u00B7 $noteText"
-                              else "cached ${mins / 60}h ago \u00B7 $noteText"
+                    val cacheStr = if (mins < 60) "cached ${mins}m ago"
+                                   else "cached ${mins / 60}h ago"
+                    noteText = "$cacheStr \u00B7 $noteText"
                 }
                 if (rec.note != null) noteText = "${rec.note} \u00B7 $noteText"
                 v.setTextViewText(R.id.note, noteText)
@@ -181,7 +202,7 @@ class WardrobeWidget : AppWidgetProvider() {
     private fun showError(ctx: Context, mgr: AppWidgetManager, id: Int, msg: String) {
         val v = RemoteViews(ctx.packageName, R.layout.widget_layout)
         v.setTextViewText(R.id.location, "WHAT TO WEAR")
-        v.setTextViewText(R.id.temp_range, "—")
+        v.setTextViewText(R.id.temp_range, "\u2014")
         v.setTextViewText(R.id.feels_like, msg)
         v.setTextViewText(R.id.conditions, "Tap to retry")
         v.setTextViewText(R.id.rec_coat, "")
@@ -189,6 +210,7 @@ class WardrobeWidget : AppWidgetProvider() {
         v.setTextViewText(R.id.rec_bottom, "")
         v.setTextViewText(R.id.rec_shoes, "")
         v.setTextViewText(R.id.note, "")
+        v.setTextViewText(R.id.btn_log, "")
         v.setOnClickPendingIntent(R.id.widget_root, refreshPendingIntent(ctx))
         mgr.updateAppWidget(id, v)
     }
@@ -299,6 +321,21 @@ class WardrobeWidget : AppWidgetProvider() {
         return result
     }
 
+    private fun distributeItems(items: List<String>): List<String> {
+        if (items.size <= 4) return items
+        // Spread evenly across 4 lines, pairing from the top
+        val lines = mutableListOf<String>()
+        val perLine = items.size / 4
+        val extra = items.size % 4
+        var i = 0
+        for (line in 0 until 4) {
+            val n = perLine + if (line < extra) 1 else 0
+            lines.add(items.subList(i, i + n).joinToString(" + "))
+            i += n
+        }
+        return lines
+    }
+
     private fun weatherIcon(code: Int): Int = when (code) {
         0, 1 -> R.drawable.ic_weather_clear
         2, 3 -> R.drawable.ic_weather_cloud
@@ -306,45 +343,6 @@ class WardrobeWidget : AppWidgetProvider() {
         71, 73, 75, 77, 85, 86 -> R.drawable.ic_weather_snow
         95, 96, 99 -> R.drawable.ic_weather_thunder
         else -> R.drawable.ic_weather_rain // drizzle, rain, showers, freezing
-    }
-
-    private fun saveCache(ctx: Context, w: Weather) {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().apply {
-            putFloat("tempMin", w.tempMin.toFloat())
-            putFloat("tempMax", w.tempMax.toFloat())
-            putFloat("feelsMin", w.feelsMin.toFloat())
-            putFloat("feelsMax", w.feelsMax.toFloat())
-            putInt("rainProb", w.rainProb)
-            putFloat("rainMm", w.rainMm.toFloat())
-            putInt("weatherCode", w.weatherCode)
-            putFloat("windSpeed", w.windSpeed.toFloat())
-            putString("location", w.location)
-            putString("phrase", w.phrase)
-            putLong("cachedAt", System.currentTimeMillis())
-            apply()
-        }
-    }
-
-    private fun loadCache(ctx: Context): Weather? {
-        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!p.contains("cachedAt")) return null
-        return Weather(
-            tempMin = p.getFloat("tempMin", 0f).toDouble(),
-            tempMax = p.getFloat("tempMax", 0f).toDouble(),
-            feelsMin = p.getFloat("feelsMin", 0f).toDouble(),
-            feelsMax = p.getFloat("feelsMax", 0f).toDouble(),
-            rainProb = p.getInt("rainProb", 0),
-            rainMm = p.getFloat("rainMm", 0f).toDouble(),
-            weatherCode = p.getInt("weatherCode", 0),
-            windSpeed = p.getFloat("windSpeed", 0.0f).toDouble(),
-            location = p.getString("location", "") ?: "",
-            phrase = p.getString("phrase", "") ?: "",
-        )
-    }
-
-    private fun cacheAge(ctx: Context): Long {
-        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return System.currentTimeMillis() - p.getLong("cachedAt", 0)
     }
 
     private fun httpGet(url: String): JSONObject {

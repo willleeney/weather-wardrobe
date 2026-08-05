@@ -1,0 +1,17 @@
+appId: com.wtw
+---
+# Add a custom clothing item
+- launchApp
+- extendedWaitUntil:
+    visible: "save"
+    timeout: 15000
+
+# Type a custom item name
+- tapOn: "add your own..."
+- inputText: "beanie"
+
+# Tap the + button
+- tapOn: "+"
+
+# The new chip should appear
+- assertVisible: "beanie"

@@ -1,0 +1,8 @@
+appId: com.wtw
+---
+# App opens and shows weather data
+- launchApp
+- extendedWaitUntil:
+    visible: "what did you wear?"
+    timeout: 15000
+- assertVisible: "save"

@@ -1,0 +1,31 @@
+appId: com.wtw
+---
+# Delete a custom item via x button with confirmation
+- launchApp
+- extendedWaitUntil:
+    visible: "save"
+    timeout: 15000
+
+# First add an item we can safely delete
+- tapOn: "add your own..."
+- inputText: "testhat"
+- tapOn: "+"
+- assertVisible: "testhat"
+
+# Tap the last x button (the one next to testhat at the bottom)
+- scrollUntilVisible:
+    element: "testhat"
+    direction: DOWN
+- tapOn:
+    text: "×"
+    index: -1
+
+# Confirmation dialog should appear
+- assertVisible: "remove"
+- assertVisible: "cancel"
+
+# Tap remove to confirm
+- tapOn: "remove"
+
+# testhat should be gone
+- assertNotVisible: "testhat"

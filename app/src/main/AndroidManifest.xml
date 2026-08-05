@@ -9,6 +9,7 @@
 
     <application
         android:label="What to Wear"
+        android:icon="@mipmap/ic_launcher"
         android:supportsRtl="true">
 
         <!-- Widget provider -->
@@ -26,10 +27,11 @@
                 android:resource="@xml/widget_info" />
         </receiver>
 
-        <!-- Permission activity (launched once to grant location) -->
+        <!-- Main activity — weather + feedback -->
         <activity
-            android:name=".PermissionActivity"
+            android:name=".FeedbackActivity"
             android:exported="true"
+            android:icon="@mipmap/ic_launcher"
             android:theme="@android:style/Theme.Material.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
